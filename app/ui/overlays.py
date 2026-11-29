@@ -13,6 +13,19 @@ def class_color(category_id: int) -> QColor:
     return QColor.fromHsv((category_id * 67 + 90) % 360, 210, 220)
 
 
+def confidence_label(confidence: float) -> str:
+    """Whole-percent label truncated (not rounded) toward zero.
+
+    Truncation keeps labels consistent with the inclusive threshold rule:
+    a box labelled ``30%`` always has confidence >= 0.30, so it is never
+    hidden by a displayed threshold of 0.30 (rounding would show 0.296 as 30%).
+    """
+    percent = round(confidence * 100)
+    if percent / 100 > confidence:
+        percent -= 1
+    return f"{percent}%"
+
+
 def render_detections(image: QImage, result: InferenceResult, classes: Mapping[int, str]) -> QImage:
     """Return a full-resolution annotated copy; empty results leave pixels alone."""
     if image.isNull():
@@ -41,7 +54,7 @@ def render_detections(image: QImage, result: InferenceResult, classes: Mapping[i
             color = class_color(detection.category_id)
             painter.setPen(QPen(color, 2))
             painter.drawRect(QRectF(left, top, right - left, bottom - top))
-            text = f"{classes[detection.category_id]} {detection.confidence:.0%}"
+            text = f"{classes[detection.category_id]} {confidence_label(detection.confidence)}"
             metrics = painter.fontMetrics()
             label_width = min(metrics.horizontalAdvance(text) + 8, image.width())
             label_height = min(metrics.height() + 4, image.height())

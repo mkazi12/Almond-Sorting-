@@ -9,6 +9,7 @@ from PySide6.QtCore import QThreadPool, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFileDialog,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.detection_filter import class_counts, filter_detections, format_threshold
 from app.image_loader import (
     MAX_IMAGE_FILE_SIZE_BYTES, MAX_IMAGE_PIXELS, ImageLoadError, load_image,
     validate_image_extension, validate_image_file_size, validate_image_limits,
@@ -32,6 +34,7 @@ from app.ui.analysis_worker import (
     AnalysisCompletion, AnalysisRequest, AnalysisWorker, rgb_pixels,
 )
 from app.ui.assets import SAMPLE_IMAGE_PATH
+from app.ui.detection_controls import ConfidenceThresholdControl
 from app.ui.overlays import render_detections
 from app.ui.preview_label import ResponsiveImageLabel
 
@@ -69,6 +72,10 @@ class MainWindow(QMainWindow):
         self.last_result: InferenceResult | None = None
         self.current_analysis: AnalysisRecord | None = None
         self.detection_counts: dict[int, int] | None = None
+        # View-only subset of current_analysis.result after the confidence
+        # threshold filter; the saved analysis is never modified.
+        self.visible_result: InferenceResult | None = None
+        self.visible_counts: dict[int, int] | None = None
         self.active_request: AnalysisRequest | None = None
         self.last_completion: AnalysisCompletion | None = None
         self.completed_analyses: dict[str, AnalysisCompletion] = {}
@@ -118,9 +125,23 @@ class MainWindow(QMainWindow):
         result_buttons.addWidget(self.save_results_button)
         result_buttons.addWidget(self.export_csv_button)
         self._enable_result_actions(False)
+
+        self.threshold_control = ConfidenceThresholdControl()
+        self.threshold_control.threshold_changed.connect(self._detection_filters_changed)
+        self.filter_status_label = QLabel("")
+        self.filter_status_label.setObjectName("filter_status")
+        self.filter_status_label.setWordWrap(True)
+        self.filter_status_label.hide()
+        filter_box = QGroupBox("Display filters (saved predictions are not changed)")
+        filter_box.setObjectName("detection_filters")
+        filter_layout = QVBoxLayout(filter_box)
+        filter_layout.addWidget(self.threshold_control)
+        filter_layout.addWidget(self.filter_status_label)
+
         layout = QVBoxLayout()
         layout.addLayout(buttons)
         layout.addWidget(self.image_label, 1)
+        layout.addWidget(filter_box)
         layout.addLayout(result_buttons)
         layout.addWidget(self.counts_label)
         layout.addWidget(self.status_label)
@@ -143,16 +164,75 @@ class MainWindow(QMainWindow):
         self.export_csv_button.setEnabled(enabled)
 
     def _show_analysis_counts(self, analysis: AnalysisRecord | None) -> None:
+        """Configure filters for ``analysis`` (reset to defaults) and refresh the view.
+
+        Default: threshold at the saved prediction floor (every detection shown).
+        """
         if analysis is None:
             self.detection_counts = None
+            self.visible_result = None
+            self.visible_counts = None
+            self.threshold_control.set_floor(None)
+            self.filter_status_label.hide()
             self.counts_label.setText("Detection counts unavailable.")
             return
         self.detection_counts = dict(analysis.class_counts)
-        summary = " | ".join(
-            f"{analysis.class_names[category_id]}: {count}"
-            for category_id, count in sorted(self.detection_counts.items())
-        )
-        self.counts_label.setText(f"Detection counts — {summary}")
+        self.threshold_control.set_floor(analysis.result.confidence_floor)
+        self._apply_detection_filters()
+
+    @property
+    def confidence_threshold(self) -> float | None:
+        """Displayed threshold, or None when no analysis is shown."""
+        return self.threshold_control.threshold if self.current_analysis is not None else None
+
+    def _detection_filters_changed(self, *_args) -> None:
+        self._apply_detection_filters()
+
+    def _apply_detection_filters(self) -> None:
+        """Redraw boxes and counts from saved predictions at the threshold.
+
+        Never calls the detector and never replaces ``current_analysis``.
+        """
+        analysis = self.current_analysis
+        if analysis is None or self.current_image is None:
+            return
+        threshold = self.threshold_control.threshold
+        visible = filter_detections(analysis.result, threshold=threshold)
+        self.visible_result = visible
+        self.visible_counts = class_counts(visible, analysis.class_names)
+        self._show_image(render_detections(self.current_image, visible, analysis.class_names))
+
+        if threshold == analysis.result.confidence_floor:
+            summary = " | ".join(
+                f"{analysis.class_names[category_id]}: {count}"
+                for category_id, count in sorted(self.detection_counts.items())
+            )
+            self.counts_label.setText(f"Detection counts — {summary}")
+        else:
+            parts = []
+            for category_id in sorted(analysis.class_names):
+                name = analysis.class_names[category_id]
+                total = analysis.class_counts[category_id]
+                if total == 0:
+                    parts.append(f"{name}: 0 (none saved)")
+                else:
+                    parts.append(f"{name}: {self.visible_counts[category_id]} of {total}")
+            self.counts_label.setText(
+                f"Visible detections (confidence ≥ {format_threshold(threshold)}) — "
+                + " | ".join(parts)
+            )
+
+        total_saved = len(analysis.result.detections)
+        if total_saved and not visible.detections:
+            self.filter_status_label.setText(
+                f"All {total_saved} saved detection(s) are hidden by the current filters. "
+                "Lower the confidence threshold; "
+                "the saved predictions are unchanged."
+            )
+            self.filter_status_label.show()
+        else:
+            self.filter_status_label.setText("")
+            self.filter_status_label.hide()
 
     def open_results(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -177,8 +257,10 @@ class MainWindow(QMainWindow):
         self.current_image = image
         self.current_analysis = analysis
         self.last_result = analysis.result
-        self._show_analysis_counts(analysis)
+        # Default filters show every saved detection, matching ``rendered``;
+        # showing it first keeps the validated render path for reopen.
         self._show_image(rendered)
+        self._show_analysis_counts(analysis)
         self._enable_result_actions(True)
         self._update_analysis_controls()
         self.status_label.setText(
@@ -291,9 +373,9 @@ class MainWindow(QMainWindow):
             if is_current:
                 self.last_result = completion.result
                 self.current_analysis = completion.analysis
-                self._show_analysis_counts(completion.analysis)
                 if completion.rendered_image is not None:
                     self._show_image(completion.rendered_image)
+                self._show_analysis_counts(completion.analysis)
                 self._enable_result_actions(True)
                 detections = len(completion.result.detections)
                 outcome = f"{detections} detection(s)" if detections else "no detections"
