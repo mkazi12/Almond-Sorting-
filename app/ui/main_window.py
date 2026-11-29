@@ -34,7 +34,7 @@ from app.ui.analysis_worker import (
     AnalysisCompletion, AnalysisRequest, AnalysisWorker, rgb_pixels,
 )
 from app.ui.assets import SAMPLE_IMAGE_PATH
-from app.ui.detection_controls import ConfidenceThresholdControl
+from app.ui.detection_controls import ClassVisibilityPanel, ConfidenceThresholdControl
 from app.ui.overlays import render_detections
 from app.ui.preview_label import ResponsiveImageLabel
 
@@ -72,8 +72,8 @@ class MainWindow(QMainWindow):
         self.last_result: InferenceResult | None = None
         self.current_analysis: AnalysisRecord | None = None
         self.detection_counts: dict[int, int] | None = None
-        # View-only subset of current_analysis.result after the confidence
-        # threshold filter; the saved analysis is never modified.
+        # View-only subset of current_analysis.result after the combined
+        # confidence + class filter; the saved analysis is never modified.
         self.visible_result: InferenceResult | None = None
         self.visible_counts: dict[int, int] | None = None
         self.active_request: AnalysisRequest | None = None
@@ -128,6 +128,9 @@ class MainWindow(QMainWindow):
 
         self.threshold_control = ConfidenceThresholdControl()
         self.threshold_control.threshold_changed.connect(self._detection_filters_changed)
+        self.class_panel = ClassVisibilityPanel()
+        self.class_panel.setObjectName("class_visibility_panel")
+        self.class_panel.visibility_changed.connect(self._detection_filters_changed)
         self.filter_status_label = QLabel("")
         self.filter_status_label.setObjectName("filter_status")
         self.filter_status_label.setWordWrap(True)
@@ -136,6 +139,8 @@ class MainWindow(QMainWindow):
         filter_box.setObjectName("detection_filters")
         filter_layout = QVBoxLayout(filter_box)
         filter_layout.addWidget(self.threshold_control)
+        filter_layout.addWidget(QLabel("Classes / legend:"))
+        filter_layout.addWidget(self.class_panel)
         filter_layout.addWidget(self.filter_status_label)
 
         layout = QVBoxLayout()
@@ -166,18 +171,20 @@ class MainWindow(QMainWindow):
     def _show_analysis_counts(self, analysis: AnalysisRecord | None) -> None:
         """Configure filters for ``analysis`` (reset to defaults) and refresh the view.
 
-        Default: threshold at the saved prediction floor (every detection shown).
+        Defaults: threshold at the saved prediction floor, every class visible.
         """
         if analysis is None:
             self.detection_counts = None
             self.visible_result = None
             self.visible_counts = None
             self.threshold_control.set_floor(None)
+            self.class_panel.set_classes(None)
             self.filter_status_label.hide()
             self.counts_label.setText("Detection counts unavailable.")
             return
         self.detection_counts = dict(analysis.class_counts)
         self.threshold_control.set_floor(analysis.result.confidence_floor)
+        self.class_panel.set_classes(analysis.class_names, analysis.class_counts)
         self._apply_detection_filters()
 
     @property
@@ -185,11 +192,15 @@ class MainWindow(QMainWindow):
         """Displayed threshold, or None when no analysis is shown."""
         return self.threshold_control.threshold if self.current_analysis is not None else None
 
+    @property
+    def visible_class_ids(self) -> frozenset[int]:
+        return self.class_panel.visible_class_ids
+
     def _detection_filters_changed(self, *_args) -> None:
         self._apply_detection_filters()
 
     def _apply_detection_filters(self) -> None:
-        """Redraw boxes and counts from saved predictions at the threshold.
+        """Redraw boxes and counts from saved predictions through one filter.
 
         Never calls the detector and never replaces ``current_analysis``.
         """
@@ -197,12 +208,22 @@ class MainWindow(QMainWindow):
         if analysis is None or self.current_image is None:
             return
         threshold = self.threshold_control.threshold
-        visible = filter_detections(analysis.result, threshold=threshold)
+        visible = filter_detections(
+            analysis.result,
+            threshold=threshold,
+            visible_class_ids=self.class_panel.visible_class_ids,
+        )
         self.visible_result = visible
         self.visible_counts = class_counts(visible, analysis.class_names)
         self._show_image(render_detections(self.current_image, visible, analysis.class_names))
+        self.class_panel.set_counts(self.visible_counts, analysis.class_counts)
 
-        if threshold == analysis.result.confidence_floor:
+        hidden_classes = [
+            category_id for category_id in sorted(analysis.class_names)
+            if category_id not in self.class_panel.visible_class_ids
+        ]
+        filtered = threshold > analysis.result.confidence_floor or bool(hidden_classes)
+        if not filtered:
             summary = " | ".join(
                 f"{analysis.class_names[category_id]}: {count}"
                 for category_id, count in sorted(self.detection_counts.items())
@@ -213,7 +234,9 @@ class MainWindow(QMainWindow):
             for category_id in sorted(analysis.class_names):
                 name = analysis.class_names[category_id]
                 total = analysis.class_counts[category_id]
-                if total == 0:
+                if category_id in hidden_classes:
+                    parts.append(f"{name}: hidden ({total} saved)")
+                elif total == 0:
                     parts.append(f"{name}: 0 (none saved)")
                 else:
                     parts.append(f"{name}: {self.visible_counts[category_id]} of {total}")
@@ -226,7 +249,7 @@ class MainWindow(QMainWindow):
         if total_saved and not visible.detections:
             self.filter_status_label.setText(
                 f"All {total_saved} saved detection(s) are hidden by the current filters. "
-                "Lower the confidence threshold; "
+                "Lower the confidence threshold or turn classes back on; "
                 "the saved predictions are unchanged."
             )
             self.filter_status_label.show()
