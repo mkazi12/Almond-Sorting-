@@ -1,5 +1,6 @@
-"""Desktop acceptance checks for SCRUM-99 (confidence-threshold slider)."""
+"""Desktop acceptance checks for SCRUM-99 (threshold slider) and SCRUM-100 (class toggles)."""
 
+import json
 import os
 import tempfile
 import time
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel
 
 from app.inference import Detection, InferenceResult
 from app.results import create_analysis, load_analysis, save_analysis
@@ -138,6 +139,13 @@ class DetectionControlTests(unittest.TestCase):
         self.assertEqual(window.visible_result.detections, (ABOVE, SHELL))
         self.assert_box_absent(window, EQUAL)
 
+    def test_threshold_applies_before_class_visibility(self):
+        window, _ = self.analysed_window()
+        window.threshold_control.set_threshold(.50)
+        window.class_panel.set_class_visible(21, False)
+        self.assertEqual(window.visible_result.detections, (EQUAL, ABOVE))
+        self.assertEqual(window.visible_counts, {17: 2, 21: 0, 30: 0})
+
     def test_slider_changes_do_not_infer_or_modify_saved_predictions(self):
         window, detector, json_path = self.reopened_window()
         saved_before = json_path.read_text(encoding="utf-8")
@@ -154,12 +162,14 @@ class DetectionControlTests(unittest.TestCase):
     def test_running_analysis_calls_detector_only_once_while_filtering(self):
         window, detector = self.analysed_window()
         window.threshold_control.set_threshold(.9)
+        window.class_panel.set_class_visible(17, False)
         window.threshold_control.set_threshold(.25)
         detector.predict.assert_called_once()
 
     def test_save_after_filtering_keeps_every_raw_detection(self):
         window, _ = self.analysed_window()
         window.threshold_control.set_threshold(1.0)
+        window.class_panel.set_class_visible(21, False)
         destination = self.directory / "filtered.json"
         save_analysis(destination, window.current_analysis)
         self.assertEqual(load_analysis(destination).result.detections, self.result.detections)
@@ -185,9 +195,83 @@ class DetectionControlTests(unittest.TestCase):
         self.assertTrue(window.filter_status_label.isHidden())
         self.assertIn("Detection counts — Almond: 3", window.counts_label.text())
 
-    def test_new_analysis_resets_threshold_to_saved_floor(self):
+    # ---- SCRUM-100 ----------------------------------------------------
+
+    def test_one_toggle_and_legend_entry_per_configured_class(self):
+        window, _ = self.analysed_window()
+        panel = window.class_panel
+        self.assertEqual(panel.class_ids, (17, 21, 30))
+        toggles = panel.findChildren(QCheckBox)
+        self.assertEqual(sorted(t.text() for t in toggles), sorted(CLASSES.values()))
+        for category_id, name in CLASSES.items():
+            entry = panel.entries[category_id]
+            self.assertEqual(entry.checkbox.text(), name)
+            self.assertTrue(entry.checkbox.isChecked())
+            self.assertEqual(entry.color, class_color(category_id))
+            self.assertIn(class_color(category_id).name(), entry.swatch.styleSheet())
+
+    def test_reopened_result_uses_saved_class_map_names_and_colors(self):
+        saved_classes = {21: "Shell fragment", 44: "Foreign material"}
+        result = InferenceResult(WIDTH, HEIGHT, .25, (SHELL,))
+        window, _, _ = self.reopened_window(result=result, classes=saved_classes)
+        panel = window.class_panel
+        self.assertEqual(panel.class_ids, (21, 44))
+        self.assertEqual([e.checkbox.text() for e in panel.entries.values()],
+                         ["Shell fragment", "Foreign material"])
+        self.assertIsNone(panel.findChild(QCheckBox, "class_toggle_17"))
+        self.assertEqual(panel.entries[21].color.name(), self.shown_pixel(window, SHELL))
+
+    def test_legend_colors_match_rendered_overlay(self):
+        window, _ = self.analysed_window()
+        for box in (EQUAL, SHELL):
+            self.assertEqual(window.class_panel.entries[box.category_id].color.name(),
+                             self.shown_pixel(window, box))
+
+    def test_toggling_one_class_leaves_others_and_restores_eligible_boxes(self):
+        window, _ = self.analysed_window()
+        panel = window.class_panel
+        window.threshold_control.set_threshold(.50)
+        panel.entries[17].checkbox.click()
+        self.assertEqual(window.visible_class_ids, {21, 30})
+        self.assertTrue(panel.entries[21].checkbox.isChecked())
+        self.assertTrue(panel.entries[30].checkbox.isChecked())
+        self.assertEqual(window.visible_result.detections, (SHELL,))
+        for box in (EQUAL, ABOVE):
+            self.assert_box_absent(window, box)
+        self.assert_box_drawn(window, SHELL)
+        self.assertIn("Almond: hidden (3 saved)", window.counts_label.text())
+        self.assertEqual(panel.entries[17].count_label.text(), "hidden (3 saved)")
+
+        panel.entries[17].checkbox.click()
+        # Restores only boxes still eligible under the 0.50 threshold.
+        self.assertEqual(window.visible_result.detections, (EQUAL, ABOVE, SHELL))
+        self.assert_box_absent(window, BELOW)
+        self.assert_box_drawn(window, EQUAL)
+        self.assertEqual(window.threshold_control.threshold, .50)
+        self.assertEqual(panel.entries[17].count_label.text(), "2 of 3 shown")
+
+    def test_class_without_detections_is_understandable_and_toggle_preserves_records(self):
+        window, detector, json_path = self.reopened_window()
+        entry = window.class_panel.entries[30]
+        self.assertEqual(entry.checkbox.text(), "Stone")
+        self.assertTrue(entry.checkbox.isEnabled())
+        self.assertEqual(entry.count_label.text(), "no detections in this result")
+        self.assertIn("configured class", entry.count_label.toolTip())
+        raw = window.current_analysis.result.detections
+        entry.checkbox.click()
+        entry.checkbox.click()
+        window.class_panel.set_class_visible(17, False)
+        self.assertIs(window.current_analysis.result.detections, raw)
+        self.assertEqual([d.category_id for d in raw], [17, 17, 17, 21])
+        self.assertEqual(dict(window.current_analysis.class_names), CLASSES)
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(payload["prediction"]["detections"]), 4)
+        detector.predict.assert_not_called()
+
+    def test_new_analysis_resets_filters_to_defaults(self):
         window, _ = self.analysed_window()
         window.threshold_control.set_threshold(.9)
+        window.class_panel.set_class_visible(17, False)
         window.run_analysis_button.click()
         deadline = time.monotonic() + 5
         while window.active_request is not None and time.monotonic() < deadline:
@@ -195,14 +279,17 @@ class DetectionControlTests(unittest.TestCase):
             time.sleep(.005)
         self.application.processEvents()
         self.assertEqual(window.confidence_threshold, .25)
+        self.assertEqual(window.visible_class_ids, {17, 21, 30})
         self.assertEqual(window.visible_result.detections, self.result.detections)
 
-    def test_new_preview_disables_slider(self):
+    def test_new_preview_clears_controls(self):
         window, _ = self.analysed_window()
         window.display_image_path(self.path)
         self.assertFalse(window.threshold_control.isEnabled())
-        self.assertIsNone(window.confidence_threshold)
+        self.assertFalse(window.class_panel.isEnabled())
+        self.assertEqual(window.class_panel.class_ids, ())
         self.assertIsNone(window.visible_result)
+        self.assertIsNotNone(window.findChild(QLabel, "class_legend_empty"))
 
 
 if __name__ == "__main__":

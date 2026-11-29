@@ -1,4 +1,4 @@
-"""Headless rules for SCRUM-99 threshold filtering."""
+"""Headless rules for SCRUM-99 threshold filtering and SCRUM-100 class visibility."""
 
 import unittest
 
@@ -72,10 +72,18 @@ class FilterTests(unittest.TestCase):
             with self.subTest(threshold=threshold), self.assertRaises(ValueError):
                 filter_detections(result, threshold=threshold)
 
+    def test_class_visibility_is_combined_with_threshold(self):
+        result = fixture_result()
+        only_17 = filter_detections(result, threshold=.50, visible_class_ids={17})
+        self.assertEqual([d.category_id for d in only_17.detections], [17, 17])
+        none = filter_detections(result, threshold=.25, visible_class_ids=())
+        self.assertEqual(none.detections, ())
+        self.assertEqual(none.confidence_floor, .25)
+
     def test_filtering_never_mutates_or_copies_raw_records(self):
         result = fixture_result()
         before = result.detections
-        visible = filter_detections(result, threshold=.9)
+        visible = filter_detections(result, threshold=.9, visible_class_ids={21})
         self.assertEqual(result.detections, before)
         self.assertIs(visible.detections[0], before[3])
         self.assertEqual(len(result.detections), 5)

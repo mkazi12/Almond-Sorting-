@@ -1,12 +1,13 @@
-"""View-only filtering of saved predictions (SCRUM-99).
+"""View-only filtering of saved predictions (SCRUM-99 / SCRUM-100).
 
 Filtering never reruns inference and never changes a saved record. It returns
 new ``InferenceResult`` objects that contain a subset of the original,
 unchanged ``Detection`` records so the same validated renderer can draw them.
 
-One rule decides visibility everywhere (overlay boxes and counts):
+One combined rule decides visibility everywhere (overlay boxes and counts):
 
     detection is visible  <=>  detection.confidence >= threshold
+                               and detection.category_id in visible classes
 
 The selectable thresholds start at the saved prediction confidence floor
 (the lowest confidence the model was asked to return) and end at 1. Values
@@ -15,7 +16,7 @@ the value used by the rule above.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from app.inference import InferenceResult, confidence_value, validate_class_map
 
@@ -76,12 +77,24 @@ def passes_threshold(confidence: float, threshold: float) -> bool:
     return confidence >= threshold
 
 
-def filter_detections(result: InferenceResult, *, threshold: float) -> InferenceResult:
-    """Return the visible subset; ``result`` and its detections are untouched."""
+def filter_detections(
+    result: InferenceResult,
+    *,
+    threshold: float,
+    visible_class_ids: Iterable[int] | None = None,
+) -> InferenceResult:
+    """Return the visible subset; ``result`` and its detections are untouched.
+
+    ``visible_class_ids=None`` means every class is visible. The confidence
+    rule is applied first, then class visibility, as in the acceptance
+    criteria; both are pure predicates so the order does not change the set.
+    """
     threshold = validate_threshold(result, threshold)
+    visible = None if visible_class_ids is None else frozenset(visible_class_ids)
     kept = tuple(
         detection for detection in result.detections
         if passes_threshold(detection.confidence, threshold)
+        and (visible is None or detection.category_id in visible)
     )
     return InferenceResult(
         result.image_width, result.image_height, result.confidence_floor, kept
