@@ -4,6 +4,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from PySide6.QtCore import QStandardPaths
 from PySide6.QtWidgets import QApplication
 
 from app.checkpoint import CheckpointError
@@ -12,6 +13,7 @@ from app.model_selection import (
     load_model_selection, restore_model_selection,
 )
 from app.ui.main_window import MainWindow
+from app.view_preferences import ViewPreferenceStore
 
 
 def main(argv=None) -> int:
@@ -47,6 +49,11 @@ def main(argv=None) -> int:
             initial_model_status = f"Restored active model {selection.model_version}."
 
     application = QApplication([sys.argv[0]])
+    # The names pick the per-user data folder, for example
+    # ~/Library/Application Support/DINOS/DINOS Almond Detection on macOS.
+    application.setOrganizationName("DINOS")
+    application.setApplicationName("DINOS Almond Detection")
+    data_folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
     window = MainWindow(
         detector=selection.detector if selection is not None else None,
         class_names=selection.class_map if selection is not None else None,

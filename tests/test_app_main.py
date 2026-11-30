@@ -1,5 +1,6 @@
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from app import __main__ as desktop
 from app.model_selection import ModelSelectionError
@@ -17,6 +18,7 @@ def test_desktop_launcher_loads_and_persists_explicit_selection():
     store = Mock()
     application = Mock()
     application.exec.return_value = 0
+    data_folder = "/user/app-data"
     with (
         patch.object(desktop, "load_model_selection", return_value=selection) as load_selection,
         patch.object(desktop, "ModelSelectionStore", return_value=store) as store_type,

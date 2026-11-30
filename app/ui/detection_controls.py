@@ -205,19 +205,22 @@ class ClassVisibilityPanel(QWidget):
         self.entries[category_id].checkbox.setChecked(visible)
 
     def set_counts(self, visible: Mapping[int, int], totals: Mapping[int, int]) -> None:
-        """Show ``visible of total`` per class; zero-detection classes say so."""
+        """Show ``visible of total`` per class; zero-detection classes say so.
+
+        Hidden is checked first so the legend agrees with the summary line.
+        """
         for category_id, entry in self.entries.items():
             total = totals.get(category_id, 0)
             shown = visible.get(category_id, 0)
-            if total == 0:
+            if not entry.checkbox.isChecked():
+                entry.count_label.setText(f"hidden ({total} saved)")
+                entry.count_label.setToolTip("")
+            elif total == 0:
                 entry.count_label.setText("no detections in this result")
                 entry.count_label.setToolTip(
                     f"{entry.name} is a configured class, but this result has no saved "
                     "detections for it. Toggling it is still allowed."
                 )
-            elif not entry.checkbox.isChecked():
-                entry.count_label.setText(f"hidden ({total} saved)")
-                entry.count_label.setToolTip("")
             else:
                 entry.count_label.setText(f"{shown} of {total} shown")
                 entry.count_label.setToolTip("")

@@ -5,7 +5,7 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
 
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QSignalBlocker, QThreadPool, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -40,7 +40,11 @@ from app.ui.analysis_worker import (
 from app.ui.assets import SAMPLE_IMAGE_PATH
 from app.ui.detection_controls import ClassVisibilityPanel, ConfidenceThresholdControl
 from app.ui.overlays import render_detections
+from app.model_registry import DEFAULT_REGISTRY_ROOT
+from app.model_workflow import ModelWorkflow, ModelError
+from app.ui.model_registry import ModelRegistryDialog
 from app.ui.preview_label import ResponsiveImageLabel
+from app.view_preferences import ViewPreferences, ViewPreferenceStore
 
 
 class MainWindow(QMainWindow):
@@ -51,6 +55,8 @@ class MainWindow(QMainWindow):
         class_names: Mapping[int, str] | None = None,
         confidence_floor: float = 0.25,
         model_label: str | None = None,
+        registry_root: str | Path = DEFAULT_REGISTRY_ROOT,
+        model_workflow: ModelWorkflow | None = None,
         max_image_file_size_bytes: int = MAX_IMAGE_FILE_SIZE_BYTES,
         max_image_pixels: int = MAX_IMAGE_PIXELS,
         session_id: str | None = None,
@@ -91,6 +97,9 @@ class MainWindow(QMainWindow):
         self.last_completion: AnalysisCompletion | None = None
         self.completed_analyses: dict[str, AnalysisCompletion] = {}
         self._active_worker: AnalysisWorker | None = None
+        # Where each session's viewing preferences are saved (SCRUM-102).
+        # None: preferences are not saved, e.g. in tests that do not need them.
+        self.view_preference_store = view_preference_store
         self.setWindowTitle("DINOS Almond Detection")
         self.resize(800, 600)
 
@@ -121,6 +130,10 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         buttons.addWidget(open_button)
         buttons.addWidget(sample_button)
+        models_button = QPushButton("Saved models")
+        models_button.setObjectName("saved_models_button")
+        models_button.clicked.connect(self.open_model_registry)
+        buttons.addWidget(models_button)
         buttons.addWidget(self.run_analysis_button)
         switch_model_button = QPushButton("Switch model")
         switch_model_button.setObjectName("switch_model_button")
@@ -150,16 +163,37 @@ class MainWindow(QMainWindow):
         self.filter_status_label.setObjectName("filter_status")
         self.filter_status_label.setWordWrap(True)
         self.filter_status_label.hide()
+        self.visible_total_label = QLabel("")
+        self.visible_total_label.setObjectName("visible_total")
+        self.reset_view_button = QPushButton("Reset to defaults")
+        self.reset_view_button.setObjectName("reset_view_button")
+        self.reset_view_button.setToolTip(
+            "Show every class at the saved confidence floor. Saved predictions are not changed."
+        )
+        self.reset_view_button.clicked.connect(self.reset_view)
+        self.reset_view_button.setEnabled(False)
+        summary_row = QHBoxLayout()
+        summary_row.addWidget(self.visible_total_label, 1)
+        summary_row.addWidget(self.reset_view_button)
+        self.view_preferences_note = QLabel("")
+        self.view_preferences_note.setObjectName("view_preferences_note")
+        self.view_preferences_note.setWordWrap(True)
+        self.view_preferences_note.hide()
         filter_box = QGroupBox("Display filters (saved predictions are not changed)")
         filter_box.setObjectName("detection_filters")
         filter_layout = QVBoxLayout(filter_box)
         filter_layout.addWidget(self.threshold_control)
         filter_layout.addWidget(QLabel("Classes / legend:"))
         filter_layout.addWidget(self.class_panel)
+        filter_layout.addLayout(summary_row)
         filter_layout.addWidget(self.filter_status_label)
+        filter_layout.addWidget(self.view_preferences_note)
 
         layout = QVBoxLayout()
         layout.addLayout(buttons)
+        self.active_model_label = QLabel(f"Active model: {model_label or 'Not configured'}")
+        self.active_model_label.setWordWrap(True)
+        layout.addWidget(self.active_model_label)
         layout.addWidget(self.image_label, 1)
         layout.addWidget(filter_box)
         layout.addLayout(result_buttons)
@@ -168,6 +202,49 @@ class MainWindow(QMainWindow):
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
+        if detector is None:
+            try:
+                active = self.model_workflow.restore()
+                if active is not None:
+                    self._use_active_model(active)
+            except ModelError as error:
+                self.status_label.setText(str(error))
+
+    def _use_active_model(self, active):
+        self.detector = active.detector
+        self.class_names = dict(active.class_map)
+        self.model_label = active.label
+        self.active_model_label.setText(f"Active model: {active.model_id} / {active.model_version}")
+        # A completed preview belongs to its original model. A running worker
+        # keeps its own detector and metadata snapshot until it finishes.
+        self.last_result = None
+        self.current_analysis = None
+        self._show_analysis_counts(None)
+        self._enable_result_actions(False)
+        if self.current_image is not None:
+            self._show_image(self.current_image)
+        self._update_analysis_controls()
+        if self._active_worker is not None:
+            self.status_label.setText(
+                f"Active model loaded: {active.model_id}. Previous analysis is still running; "
+                "the new model will be used for the next analysis."
+            )
+        else:
+            self.status_label.setText(f"Active model loaded: {active.model_id}. Ready to analyze.")
+
+    def activate_model(self, model_id):
+        active = self.model_workflow.activate(model_id)
+        self._use_active_model(active)
+
+    def open_model_registry(self) -> None:
+        if self.registry_dialog is None:
+            self.registry_dialog = ModelRegistryDialog(
+                self.registry_root, self, workflow=self.model_workflow, activate=self.activate_model,
+            )
+        else:
+            self.registry_dialog.refresh()
+        self.registry_dialog.show()
+        self.registry_dialog.raise_()
 
     def choose_model(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -218,9 +295,10 @@ class MainWindow(QMainWindow):
         self.export_csv_button.setEnabled(enabled)
 
     def _show_analysis_counts(self, analysis: AnalysisRecord | None) -> None:
-        """Configure filters for ``analysis`` (reset to defaults) and refresh the view.
+        """Configure filters for ``analysis`` and refresh the view.
 
-        Defaults: threshold at the saved prediction floor, every class visible.
+        Starts from the defaults (threshold at the saved prediction floor,
+        every class visible), then applies the session's saved preferences.
         """
         if analysis is None:
             self.detection_counts = None
@@ -229,12 +307,78 @@ class MainWindow(QMainWindow):
             self.threshold_control.set_floor(None)
             self.class_panel.set_classes(None)
             self.filter_status_label.hide()
+            self.visible_total_label.setText("")
+            self.reset_view_button.setEnabled(False)
+            self._show_view_preferences_note("")
             self.counts_label.setText("Detection counts unavailable.")
             return
         self.detection_counts = dict(analysis.class_counts)
         self.threshold_control.set_floor(analysis.result.confidence_floor)
         self.class_panel.set_classes(analysis.class_names, analysis.class_counts)
+        saved = self._load_view_preferences(analysis)
+        if saved is not None:
+            self._set_view_controls(saved)
+        self.reset_view_button.setEnabled(True)
         self._apply_detection_filters()
+
+    # ---- Viewing preferences (SCRUM-102) ------------------------------
+
+    def _load_view_preferences(self, analysis: AnalysisRecord) -> ViewPreferences | None:
+        """The session's saved preferences, or None to keep the defaults."""
+        self._show_view_preferences_note("")
+        if self.view_preference_store is None:
+            return None
+        if analysis.session_id is None:
+            self._show_view_preferences_note(
+                "Viewing preferences are not saved for results files created "
+                "before sessions were recorded."
+            )
+            return None
+        try:
+            return self.view_preference_store.load(analysis.session_id)
+        except (OSError, ValueError) as error:
+            self._show_view_preferences_note(
+                f"Saved viewing preferences could not be restored ({error}). Showing defaults."
+            )
+            return None
+
+    def _save_view_preferences(self) -> None:
+        analysis = self.current_analysis
+        if self.view_preference_store is None or analysis is None or analysis.session_id is None:
+            return
+        hidden = frozenset(self.class_panel.class_ids) - self.class_panel.visible_class_ids
+        try:
+            self.view_preference_store.save(
+                analysis.session_id, ViewPreferences(self.threshold_control.threshold, hidden)
+            )
+            self._show_view_preferences_note("")  # clear any earlier problem
+        except (OSError, ValueError) as error:
+            self._show_view_preferences_note(f"Viewing preferences could not be saved ({error}).")
+
+    def _set_view_controls(self, preferences: ViewPreferences) -> None:
+        """Move the controls without triggering a redraw or save per change.
+
+        The slider snaps the threshold into the saved floor..1 range.
+        """
+        with QSignalBlocker(self.threshold_control), QSignalBlocker(self.class_panel):
+            self.threshold_control.set_threshold(preferences.threshold)
+            for category_id in self.class_panel.class_ids:
+                self.class_panel.set_class_visible(
+                    category_id, category_id not in preferences.hidden_class_ids
+                )
+
+    def reset_view(self) -> None:
+        """Return to the defaults: the saved confidence floor, every class visible."""
+        analysis = self.current_analysis
+        if analysis is None:
+            return
+        self._set_view_controls(ViewPreferences(analysis.result.confidence_floor))
+        self._apply_detection_filters()
+        self._save_view_preferences()
+
+    def _show_view_preferences_note(self, text: str) -> None:
+        self.view_preferences_note.setText(text)
+        self.view_preferences_note.setVisible(bool(text))
 
     @property
     def confidence_threshold(self) -> float | None:
@@ -247,6 +391,7 @@ class MainWindow(QMainWindow):
 
     def _detection_filters_changed(self, *_args) -> None:
         self._apply_detection_filters()
+        self._save_view_preferences()
 
     def _apply_detection_filters(self) -> None:
         """Redraw boxes and counts from saved predictions through one filter.
@@ -295,6 +440,11 @@ class MainWindow(QMainWindow):
             )
 
         total_saved = len(analysis.result.detections)
+        # Summed from the same per-class counts as the legend, so they always agree.
+        total_visible = sum(self.visible_counts.values())
+        self.visible_total_label.setText(
+            f"Showing {total_visible} of {total_saved} saved detection(s)"
+        )
         if total_saved and not visible.detections:
             self.filter_status_label.setText(
                 f"All {total_saved} saved detection(s) are hidden by the current filters. "
@@ -444,6 +594,7 @@ class MainWindow(QMainWindow):
             request.image_id == self.current_image_id
             and request.image_path == self.current_path
             and request.model_version == self.active_model_version
+            and request.detector is self.detector
         )
         if completion.succeeded:
             if is_current:
