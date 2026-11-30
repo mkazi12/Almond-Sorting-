@@ -135,12 +135,15 @@ class MainWindow(QMainWindow):
         self.filter_status_label.setObjectName("filter_status")
         self.filter_status_label.setWordWrap(True)
         self.filter_status_label.hide()
+        self.visible_total_label = QLabel("")
+        self.visible_total_label.setObjectName("visible_total")
         filter_box = QGroupBox("Display filters (saved predictions are not changed)")
         filter_box.setObjectName("detection_filters")
         filter_layout = QVBoxLayout(filter_box)
         filter_layout.addWidget(self.threshold_control)
         filter_layout.addWidget(QLabel("Classes / legend:"))
         filter_layout.addWidget(self.class_panel)
+        filter_layout.addWidget(self.visible_total_label)
         filter_layout.addWidget(self.filter_status_label)
 
         layout = QVBoxLayout()
@@ -180,6 +183,7 @@ class MainWindow(QMainWindow):
             self.threshold_control.set_floor(None)
             self.class_panel.set_classes(None)
             self.filter_status_label.hide()
+            self.visible_total_label.setText("")
             self.counts_label.setText("Detection counts unavailable.")
             return
         self.detection_counts = dict(analysis.class_counts)
@@ -246,6 +250,11 @@ class MainWindow(QMainWindow):
             )
 
         total_saved = len(analysis.result.detections)
+        # Summed from the same per-class counts as the legend, so they always agree.
+        total_visible = sum(self.visible_counts.values())
+        self.visible_total_label.setText(
+            f"Showing {total_visible} of {total_saved} saved detection(s)"
+        )
         if total_saved and not visible.detections:
             self.filter_status_label.setText(
                 f"All {total_saved} saved detection(s) are hidden by the current filters. "
