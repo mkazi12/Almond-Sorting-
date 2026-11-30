@@ -33,11 +33,18 @@ for the selected versions and installation verification limits.
 - Inspect successful rendered boxes, labels and confidence values.
 - Save successful analysis as JSON, or export its detections as CSV.
 - Open a saved JSON result to restore its image and overlays without running inference.
+- Browse **Saved models** to inspect saved versions, classes, dataset provenance,
+  checkpoint availability and validation summaries. See [registry format](docs/model_registry.md).
+- Import compatible ZIP packages, explicitly activate a saved model, and export
+  reusable packages from that view. Install `requirements-models.txt` for this workflow.
 
-The desktop can preview images without a model configured. Supplying an inference
-configuration loads the shared RF-DETR adapter at startup. A preview alone cannot be saved
-as a successful analysis. A completed inference with zero detections can be saved and
-exported.
+The desktop previews images immediately. **Run Analysis** performs inference in a
+background worker using a snapshot of the selected model, image and session.
+An explicit inference configuration loads the shared RF-DETR adapter at startup;
+otherwise the desktop restores the last successfully activated registry model.
+Without a valid model it remains in preview mode. Registry models use the pinned
+RF-DETR CPU adapter. A preview alone cannot be saved as a successful analysis;
+a completed inference with zero detections can be saved and exported.
 
 JSON contains the source-image reference and SHA-256, model label when available, class
 map, original image dimensions, prediction confidence floor and detections. Reopening

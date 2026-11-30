@@ -36,6 +36,9 @@ from app.ui.analysis_worker import (
 from app.ui.assets import SAMPLE_IMAGE_PATH
 from app.ui.detection_controls import ClassVisibilityPanel, ConfidenceThresholdControl
 from app.ui.overlays import render_detections
+from app.model_registry import DEFAULT_REGISTRY_ROOT
+from app.model_workflow import ModelWorkflow, ModelError
+from app.ui.model_registry import ModelRegistryDialog
 from app.ui.preview_label import ResponsiveImageLabel
 
 
@@ -47,6 +50,8 @@ class MainWindow(QMainWindow):
         class_names: Mapping[int, str] | None = None,
         confidence_floor: float = 0.25,
         model_label: str | None = None,
+        registry_root: str | Path = DEFAULT_REGISTRY_ROOT,
+        model_workflow: ModelWorkflow | None = None,
         max_image_file_size_bytes: int = MAX_IMAGE_FILE_SIZE_BYTES,
         max_image_pixels: int = MAX_IMAGE_PIXELS,
         session_id: str | None = None,
@@ -63,6 +68,10 @@ class MainWindow(QMainWindow):
         self.class_names = dict(class_names or {})
         self.confidence_floor = confidence_value(confidence_floor)
         self.model_label = model_label
+        self.registry_root = Path(registry_root).resolve()
+        self.model_workflow = model_workflow or ModelWorkflow(self.registry_root)
+        self.registry_root = self.model_workflow.root
+        self.registry_dialog = None
         self.session_id = session_id or uuid4().hex
         self.max_image_file_size_bytes = max_image_file_size_bytes
         self.max_image_pixels = max_image_pixels
@@ -110,6 +119,10 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         buttons.addWidget(open_button)
         buttons.addWidget(sample_button)
+        models_button = QPushButton("Saved models")
+        models_button.setObjectName("saved_models_button")
+        models_button.clicked.connect(self.open_model_registry)
+        buttons.addWidget(models_button)
         buttons.addWidget(self.run_analysis_button)
         open_results_button = QPushButton("Open saved results")
         open_results_button.setObjectName("open_results_button")
@@ -145,6 +158,9 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
         layout.addLayout(buttons)
+        self.active_model_label = QLabel(f"Active model: {model_label or 'Not configured'}")
+        self.active_model_label.setWordWrap(True)
+        layout.addWidget(self.active_model_label)
         layout.addWidget(self.image_label, 1)
         layout.addWidget(filter_box)
         layout.addLayout(result_buttons)
@@ -153,6 +169,49 @@ class MainWindow(QMainWindow):
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
+        if detector is None:
+            try:
+                active = self.model_workflow.restore()
+                if active is not None:
+                    self._use_active_model(active)
+            except ModelError as error:
+                self.status_label.setText(str(error))
+
+    def _use_active_model(self, active):
+        self.detector = active.detector
+        self.class_names = dict(active.class_map)
+        self.model_label = active.label
+        self.active_model_label.setText(f"Active model: {active.model_id} / {active.model_version}")
+        # A completed preview belongs to its original model. A running worker
+        # keeps its own detector and metadata snapshot until it finishes.
+        self.last_result = None
+        self.current_analysis = None
+        self._show_analysis_counts(None)
+        self._enable_result_actions(False)
+        if self.current_image is not None:
+            self._show_image(self.current_image)
+        self._update_analysis_controls()
+        if self._active_worker is not None:
+            self.status_label.setText(
+                f"Active model loaded: {active.model_id}. Previous analysis is still running; "
+                "the new model will be used for the next analysis."
+            )
+        else:
+            self.status_label.setText(f"Active model loaded: {active.model_id}. Ready to analyze.")
+
+    def activate_model(self, model_id):
+        active = self.model_workflow.activate(model_id)
+        self._use_active_model(active)
+
+    def open_model_registry(self) -> None:
+        if self.registry_dialog is None:
+            self.registry_dialog = ModelRegistryDialog(
+                self.registry_root, self, workflow=self.model_workflow, activate=self.activate_model,
+            )
+        else:
+            self.registry_dialog.refresh()
+        self.registry_dialog.show()
+        self.registry_dialog.raise_()
 
     def open_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -391,6 +450,7 @@ class MainWindow(QMainWindow):
             request.image_id == self.current_image_id
             and request.image_path == self.current_path
             and request.model_version == self.active_model_version
+            and request.detector is self.detector
         )
         if completion.succeeded:
             if is_current:
