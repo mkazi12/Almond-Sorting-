@@ -1,11 +1,14 @@
 """Transactional model transfer, activation and desktop recovery contracts."""
 
 import json
+import threading
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
 import zipfile
 
 import pytest
+from PySide6.QtCore import QThreadPool
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -13,7 +16,9 @@ from app.inference import Detection, InferenceResult, RGBImage
 from app.model_registry import read_registry
 from app.model_workflow import ModelError, ModelWorkflow, sha256
 from app.rfdetr_detector import RFDETRDetector
+from app.results import load_analysis, save_analysis
 from app.ui.main_window import MainWindow
+from app.ui.preview_label import ResponsiveImageLabel
 
 
 def write_model(root, model_id="a", **changes):
@@ -207,32 +212,155 @@ def test_desktop_import_activate_export_and_restart(tmp_path, qt_application):
             restarted.close()
 
 
-def test_inflight_prediction_uses_original_model_and_classes(tmp_path, qt_application):
+def wait_for_completion(window, application):
+    deadline = time.monotonic() + 5
+    while window.active_request is not None and time.monotonic() < deadline:
+        application.processEvents()
+        time.sleep(.005)
+    application.processEvents()
+    assert window.active_request is None, "Background analysis did not finish"
+
+
+@pytest.mark.parametrize("replacement", ["b", "a"])
+@pytest.mark.parametrize("prediction_fails", [False, True])
+def test_model_switch_during_background_analysis(
+    tmp_path, qt_application, replacement, prediction_fails,
+):
     service = workflow(tmp_path / "registry")
     write_model(service.root, "a")
     write_model(service.root, "b", class_map={"8": "New label"}, output_class_map=[None, 8])
+    window = MainWindow(model_workflow=service, session_id="switch-session")
+    started, release = threading.Event(), threading.Event()
+    gui_thread = threading.get_ident()
+    try:
+        image = QImage(20, 20, QImage.Format.Format_RGB32)
+        image.fill(0)
+        path = tmp_path / "image.png"
+        assert image.save(str(path))
+        window.display_image_path(path)
+        assert not window.run_analysis_button.isEnabled()
+        window.activate_model("a")
+        assert window.run_analysis_button.isEnabled()
+        original_label, original = window.model_label, window.detector
+
+        def predict(pixels, *, confidence_floor):
+            assert threading.get_ident() != gui_thread
+            started.set()
+            assert release.wait(5), "Test did not release the background detector"
+            if prediction_fails:
+                raise RuntimeError("old model failed")
+            return InferenceResult(20, 20, confidence_floor, (Detection(17, .9, (1, 1, 10, 10)),))
+
+        original.predict.side_effect = predict
+        window.run_analysis_button.click()
+        assert started.wait(3)
+        request = window.active_request
+        assert request.detector is original
+        assert request.session_id == "switch-session"
+        assert not window.run_analysis_button.isEnabled()
+        # Activation happens on the GUI thread while inference is blocked.
+        window.activate_model(replacement)
+        assert service.active.model_id == replacement
+        assert window.detector is not original
+        assert not window.run_analysis_button.isEnabled()
+        window.run_analysis()  # A second worker must not start yet.
+        window.detector.predict.assert_not_called()
+        release.set()
+        wait_for_completion(window, qt_application)
+        completion = window.completed_analyses[request.request_id]
+        assert completion.request is request
+        assert window.current_analysis is None
+        assert window.last_result is None
+        assert not window.save_results_button.isEnabled()
+        assert window.image_label.source_image == image
+        assert window.run_analysis_button.isEnabled()
+        if prediction_fails:
+            assert "old model failed" in completion.error
+        else:
+            assert completion.succeeded
+            assert completion.analysis.model_label == original_label
+            assert completion.analysis.session_id == "switch-session"
+            assert dict(completion.analysis.class_names) == {17: "Almond"}
+            assert completion.analysis.result.detections[0].category_id == 17
+            saved = tmp_path / "original.json"
+            save_analysis(saved, completion.analysis)
+            assert load_analysis(saved).model_label == original_label
+
+        category = 8 if replacement == "b" else 17
+        window.detector.predict.return_value = InferenceResult(
+            20, 20, .25, (Detection(category, .8, (2, 2, 12, 12)),),
+        )
+        window.run_analysis_button.click()
+        wait_for_completion(window, qt_application)
+        assert window.current_analysis.model_label == window.model_label
+        assert window.current_analysis.session_id == "switch-session"
+        assert dict(window.current_analysis.class_names) == window.class_names
+        assert window.current_analysis.result.detections[0].category_id == category
+        assert window.save_results_button.isEnabled()
+        assert isinstance(window.image_label, ResponsiveImageLabel)
+        window.detector.predict.assert_called_once()
+        # Display filters and resizing keep the original saved predictions.
+        analysis = window.current_analysis
+        window.threshold_control.set_floor(.9)
+        window._apply_detection_filters()
+        assert not window.visible_result.detections
+        assert window.current_analysis is analysis
+        window.image_label.resize(160, 80)
+        window.image_label.set_source_image(window.image_label.source_image)
+        qt_application.processEvents()
+        assert window.image_label.pixmap().width() <= 160
+        window.detector.predict.assert_called_once()
+        saved = tmp_path / "replacement.json"
+        save_analysis(saved, analysis)
+        window.display_results_path(saved)
+        assert window.current_analysis.session_id == "switch-session"
+        assert window.current_analysis.model_label == window.model_label
+        window.detector.predict.assert_called_once()
+    finally:
+        release.set()
+        QThreadPool.globalInstance().waitForDone(5000)
+        qt_application.processEvents()
+        window.close()
+
+
+def test_failed_activation_during_background_analysis_keeps_current_request(tmp_path, qt_application):
+    service = workflow(tmp_path / "registry")
+    write_model(service.root, "a")
+    write_model(service.root, "b")
     window = MainWindow(model_workflow=service)
+    started, release = threading.Event(), threading.Event()
     try:
         window.activate_model("a")
-        original_label = window.model_label
         original = window.detector
         image = QImage(20, 20, QImage.Format.Format_RGB32)
         image.fill(0)
         path = tmp_path / "image.png"
-        image.save(str(path))
+        assert image.save(str(path))
+        window.display_image_path(path)
 
         def predict(pixels, *, confidence_floor):
-            window.activate_model("b")
-            return InferenceResult(20, 20, confidence_floor, (Detection(17, .9, (1, 1, 10, 10)),))
+            started.set()
+            assert release.wait(5)
+            return InferenceResult(20, 20, confidence_floor)
 
         original.predict.side_effect = predict
-        window.display_image_path(path)
-        assert service.active.model_id == "b"
-        assert window.current_analysis.model_label == original_label
-        assert dict(window.current_analysis.class_names) == {17: "Almond"}
-        assert window.current_analysis.result.detections[0].category_id == 17
-        window.detector.predict.assert_not_called()
+        window.run_analysis_button.click()
+        assert started.wait(3)
+        request = window.active_request
+        service.loader.side_effect = RuntimeError("bad checkpoint")
+        with pytest.raises(ModelError, match="bad checkpoint"):
+            window.activate_model("b")
+        assert window.detector is original
+        assert window.active_request is request
+        release.set()
+        wait_for_completion(window, qt_application)
+        assert window.current_analysis.model_label == request.model_version
+        assert window.current_analysis.session_id == window.session_id
+        assert window.save_results_button.isEnabled()
     finally:
+        release.set()
+        QThreadPool.globalInstance().waitForDone(5000)
+        qt_application.processEvents()
         window.close()
 
 

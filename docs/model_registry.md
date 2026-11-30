@@ -14,12 +14,20 @@ refresh and reopening read disk without changing the active model.
   checkpoint. Choose a new filename outside the registry; existing destinations
   are not overwritten. The exported checkpoint hash is checked before publication.
 
-Startup restores `models/active_model.json`, checking the recorded metadata and
+Unless an explicit inference configuration supplies a detector, startup restores
+`models/active_model.json`, checking the recorded metadata and
 checkpoint hashes. If the saved model is missing or changed, the window displays
 an error and remains in preview mode. No other model is silently substituted.
-Each analysis captures its detector, class map, confidence and model identity at
-its start; replacing the active model cannot relabel an in-flight result. Existing
-saved analyses keep the model label and class map used to produce them.
+Choose an image, then press **Run Analysis**. The background worker captures its
+detector, class map, confidence, model identity and session ID at the start.
+Switching models clears the displayed results and overlays. A running analysis
+finishes with its original snapshot and is retained in the session's completion
+history; it cannot overwrite the new model's preview. **Run Analysis** becomes
+available again when that worker finishes. Failed activation leaves the previous
+model and running request intact. Existing saved analyses keep their original
+model label, class map and session ID; reopening them does not run inference.
+Responsive overlays, confidence filtering and class visibility use saved
+predictions without changing the stored analysis.
 
 ## Runtime
 
@@ -34,8 +42,9 @@ This combines the pinned training runtime with Qt and Pillow. Use it **instead o
 `requirements.txt`, whose NumPy 2.x pin conflicts with the RF-DETR NumPy 1.x pin.
 The loader supports RF-DETR 1.3.0 / torch 2.8.0, default nano/small/medium/base/large
 object-detection architectures and CPU execution. Custom architectures and
-segmentation models are rejected. Loading and prediction currently run
-synchronously in the desktop, so large models may take time to open.
+segmentation models are rejected. Model loading and package validation run
+synchronously in the desktop, so large models may take time to open. Image
+analysis runs in the background AnalysisWorker.
 
 The adapter uses restricted `torch.load(weights_only=True)` with the passive
 `argparse.Namespace` container allowed for training metadata, then a strict tensor
@@ -105,7 +114,10 @@ This workflow does not fabricate production records or validation metrics.
 
 `python -m pytest -q` covers import rejection, duplicate IDs, round-trip metadata
 and hashes, failed-load rollback, failed-persistence rollback, restart restoration,
-and inference identity during replacement. These tests inject small test detectors.
+and model switching during real Qt background analysis (including failed
+prediction, failed activation and reactivation of the same model). These tests
+inject small test detectors; they also verify session persistence, stale-result
+isolation and the next analysis using the newly selected model.
 
 For the real pinned CPU runtime and a local official nano checkpoint:
 
