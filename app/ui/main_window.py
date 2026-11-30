@@ -5,7 +5,7 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
 
-from PySide6.QtCore import QThreadPool, Qt
+from PySide6.QtCore import QSignalBlocker, QThreadPool, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -40,6 +40,7 @@ from app.model_registry import DEFAULT_REGISTRY_ROOT
 from app.model_workflow import ModelWorkflow, ModelError
 from app.ui.model_registry import ModelRegistryDialog
 from app.ui.preview_label import ResponsiveImageLabel
+from app.view_preferences import ViewPreferences, ViewPreferenceStore
 
 
 class MainWindow(QMainWindow):
@@ -55,6 +56,7 @@ class MainWindow(QMainWindow):
         max_image_file_size_bytes: int = MAX_IMAGE_FILE_SIZE_BYTES,
         max_image_pixels: int = MAX_IMAGE_PIXELS,
         session_id: str | None = None,
+        view_preference_store: ViewPreferenceStore | None = None,
     ):
         super().__init__()
         validate_image_limits(max_image_file_size_bytes, max_image_pixels)
@@ -89,6 +91,9 @@ class MainWindow(QMainWindow):
         self.last_completion: AnalysisCompletion | None = None
         self.completed_analyses: dict[str, AnalysisCompletion] = {}
         self._active_worker: AnalysisWorker | None = None
+        # Where each session's viewing preferences are saved (SCRUM-102).
+        # None: preferences are not saved, e.g. in tests that do not need them.
+        self.view_preference_store = view_preference_store
         self.setWindowTitle("DINOS Almond Detection")
         self.resize(800, 600)
 
@@ -148,13 +153,31 @@ class MainWindow(QMainWindow):
         self.filter_status_label.setObjectName("filter_status")
         self.filter_status_label.setWordWrap(True)
         self.filter_status_label.hide()
+        self.visible_total_label = QLabel("")
+        self.visible_total_label.setObjectName("visible_total")
+        self.reset_view_button = QPushButton("Reset to defaults")
+        self.reset_view_button.setObjectName("reset_view_button")
+        self.reset_view_button.setToolTip(
+            "Show every class at the saved confidence floor. Saved predictions are not changed."
+        )
+        self.reset_view_button.clicked.connect(self.reset_view)
+        self.reset_view_button.setEnabled(False)
+        summary_row = QHBoxLayout()
+        summary_row.addWidget(self.visible_total_label, 1)
+        summary_row.addWidget(self.reset_view_button)
+        self.view_preferences_note = QLabel("")
+        self.view_preferences_note.setObjectName("view_preferences_note")
+        self.view_preferences_note.setWordWrap(True)
+        self.view_preferences_note.hide()
         filter_box = QGroupBox("Display filters (saved predictions are not changed)")
         filter_box.setObjectName("detection_filters")
         filter_layout = QVBoxLayout(filter_box)
         filter_layout.addWidget(self.threshold_control)
         filter_layout.addWidget(QLabel("Classes / legend:"))
         filter_layout.addWidget(self.class_panel)
+        filter_layout.addLayout(summary_row)
         filter_layout.addWidget(self.filter_status_label)
+        filter_layout.addWidget(self.view_preferences_note)
 
         layout = QVBoxLayout()
         layout.addLayout(buttons)
@@ -228,9 +251,10 @@ class MainWindow(QMainWindow):
         self.export_csv_button.setEnabled(enabled)
 
     def _show_analysis_counts(self, analysis: AnalysisRecord | None) -> None:
-        """Configure filters for ``analysis`` (reset to defaults) and refresh the view.
+        """Configure filters for ``analysis`` and refresh the view.
 
-        Defaults: threshold at the saved prediction floor, every class visible.
+        Starts from the defaults (threshold at the saved prediction floor,
+        every class visible), then applies the session's saved preferences.
         """
         if analysis is None:
             self.detection_counts = None
@@ -239,12 +263,78 @@ class MainWindow(QMainWindow):
             self.threshold_control.set_floor(None)
             self.class_panel.set_classes(None)
             self.filter_status_label.hide()
+            self.visible_total_label.setText("")
+            self.reset_view_button.setEnabled(False)
+            self._show_view_preferences_note("")
             self.counts_label.setText("Detection counts unavailable.")
             return
         self.detection_counts = dict(analysis.class_counts)
         self.threshold_control.set_floor(analysis.result.confidence_floor)
         self.class_panel.set_classes(analysis.class_names, analysis.class_counts)
+        saved = self._load_view_preferences(analysis)
+        if saved is not None:
+            self._set_view_controls(saved)
+        self.reset_view_button.setEnabled(True)
         self._apply_detection_filters()
+
+    # ---- Viewing preferences (SCRUM-102) ------------------------------
+
+    def _load_view_preferences(self, analysis: AnalysisRecord) -> ViewPreferences | None:
+        """The session's saved preferences, or None to keep the defaults."""
+        self._show_view_preferences_note("")
+        if self.view_preference_store is None:
+            return None
+        if analysis.session_id is None:
+            self._show_view_preferences_note(
+                "Viewing preferences are not saved for results files created "
+                "before sessions were recorded."
+            )
+            return None
+        try:
+            return self.view_preference_store.load(analysis.session_id)
+        except (OSError, ValueError) as error:
+            self._show_view_preferences_note(
+                f"Saved viewing preferences could not be restored ({error}). Showing defaults."
+            )
+            return None
+
+    def _save_view_preferences(self) -> None:
+        analysis = self.current_analysis
+        if self.view_preference_store is None or analysis is None or analysis.session_id is None:
+            return
+        hidden = frozenset(self.class_panel.class_ids) - self.class_panel.visible_class_ids
+        try:
+            self.view_preference_store.save(
+                analysis.session_id, ViewPreferences(self.threshold_control.threshold, hidden)
+            )
+            self._show_view_preferences_note("")  # clear any earlier problem
+        except (OSError, ValueError) as error:
+            self._show_view_preferences_note(f"Viewing preferences could not be saved ({error}).")
+
+    def _set_view_controls(self, preferences: ViewPreferences) -> None:
+        """Move the controls without triggering a redraw or save per change.
+
+        The slider snaps the threshold into the saved floor..1 range.
+        """
+        with QSignalBlocker(self.threshold_control), QSignalBlocker(self.class_panel):
+            self.threshold_control.set_threshold(preferences.threshold)
+            for category_id in self.class_panel.class_ids:
+                self.class_panel.set_class_visible(
+                    category_id, category_id not in preferences.hidden_class_ids
+                )
+
+    def reset_view(self) -> None:
+        """Return to the defaults: the saved confidence floor, every class visible."""
+        analysis = self.current_analysis
+        if analysis is None:
+            return
+        self._set_view_controls(ViewPreferences(analysis.result.confidence_floor))
+        self._apply_detection_filters()
+        self._save_view_preferences()
+
+    def _show_view_preferences_note(self, text: str) -> None:
+        self.view_preferences_note.setText(text)
+        self.view_preferences_note.setVisible(bool(text))
 
     @property
     def confidence_threshold(self) -> float | None:
@@ -257,6 +347,7 @@ class MainWindow(QMainWindow):
 
     def _detection_filters_changed(self, *_args) -> None:
         self._apply_detection_filters()
+        self._save_view_preferences()
 
     def _apply_detection_filters(self) -> None:
         """Redraw boxes and counts from saved predictions through one filter.
@@ -305,6 +396,11 @@ class MainWindow(QMainWindow):
             )
 
         total_saved = len(analysis.result.detections)
+        # Summed from the same per-class counts as the legend, so they always agree.
+        total_visible = sum(self.visible_counts.values())
+        self.visible_total_label.setText(
+            f"Showing {total_visible} of {total_saved} saved detection(s)"
+        )
         if total_saved and not visible.detections:
             self.filter_status_label.setText(
                 f"All {total_saved} saved detection(s) are hidden by the current filters. "
