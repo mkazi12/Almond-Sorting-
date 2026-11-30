@@ -26,6 +26,10 @@ from app.image_loader import (
 from app.inference import (
     Detector, InferenceResult, confidence_value, validate_class_map,
 )
+from app.model_selection import (
+    ActiveModelSelection, ModelSelectionStore, default_model_selection_path,
+    load_model_selection,
+)
 from app.results import (
     AnalysisRecord, ResultFileError, export_csv, load_analysis,
     save_analysis, source_image_sha256,
@@ -50,6 +54,9 @@ class MainWindow(QMainWindow):
         max_image_file_size_bytes: int = MAX_IMAGE_FILE_SIZE_BYTES,
         max_image_pixels: int = MAX_IMAGE_PIXELS,
         session_id: str | None = None,
+        model_selection_store: ModelSelectionStore | None = None,
+        model_selection_loader=load_model_selection,
+        initial_model_status: str | None = None,
     ):
         super().__init__()
         validate_image_limits(max_image_file_size_bytes, max_image_pixels)
@@ -63,6 +70,10 @@ class MainWindow(QMainWindow):
         self.class_names = dict(class_names or {})
         self.confidence_floor = confidence_value(confidence_floor)
         self.model_label = model_label
+        self.model_selection_store = model_selection_store or ModelSelectionStore(
+            default_model_selection_path()
+        )
+        self._model_selection_loader = model_selection_loader
         self.session_id = session_id or uuid4().hex
         self.max_image_file_size_bytes = max_image_file_size_bytes
         self.max_image_pixels = max_image_pixels
@@ -87,10 +98,10 @@ class MainWindow(QMainWindow):
         self.image_label.setObjectName("image_label")
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label.setWordWrap(True)
-        self.status_label = QLabel(
+        self.status_label = QLabel(initial_model_status or (
             "Choose an image to analyze." if detector is not None
             else "Model not configured. Open an image to preview it."
-        )
+        ))
         self.status_label.setObjectName("inference_status")
         self.status_label.setWordWrap(True)
         self.counts_label = QLabel("Detection counts unavailable.")
@@ -111,6 +122,10 @@ class MainWindow(QMainWindow):
         buttons.addWidget(open_button)
         buttons.addWidget(sample_button)
         buttons.addWidget(self.run_analysis_button)
+        switch_model_button = QPushButton("Switch model")
+        switch_model_button.setObjectName("switch_model_button")
+        switch_model_button.clicked.connect(self.choose_model)
+        buttons.addWidget(switch_model_button)
         open_results_button = QPushButton("Open saved results")
         open_results_button.setObjectName("open_results_button")
         open_results_button.clicked.connect(self.open_results)
@@ -153,6 +168,40 @@ class MainWindow(QMainWindow):
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
+
+    def choose_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose an inference configuration", "", "Inference JSON (*.json)"
+        )
+        if path:
+            self.switch_model(path)
+
+    def switch_model(self, config_path: str | Path) -> bool:
+        """Load and persist a replacement before changing any active state."""
+        previous = self.active_model_version
+        try:
+            replacement = self._model_selection_loader(config_path)
+            if not isinstance(replacement, ActiveModelSelection):
+                raise TypeError("model loader did not return an ActiveModelSelection")
+            # Persistence is part of the commit. If it fails, the in-memory
+            # model remains aligned with what the next application start sees.
+            self.model_selection_store.save(replacement)
+        except Exception as error:
+            reason = str(error).strip() or type(error).__name__
+            retained = (
+                f" Active model remains {previous}." if previous is not None
+                else " No model was activated."
+            )
+            self.status_label.setText(f"Could not switch model: {reason}.{retained}")
+            return False
+
+        self.detector = replacement.detector
+        self.class_names = dict(replacement.class_map)
+        self.confidence_floor = replacement.confidence_floor
+        self.model_label = replacement.model_version
+        self._update_analysis_controls()
+        self.status_label.setText(f"Active model switched to {replacement.model_version}.")
+        return True
 
     def open_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -328,6 +377,10 @@ class MainWindow(QMainWindow):
             return None
         version = self.model_label or getattr(self.detector, "model_label", None)
         return version if isinstance(version, str) and version.strip() else type(self.detector).__name__
+
+    @property
+    def active_model_id(self) -> str | None:
+        return self.active_model_version
 
     def _update_analysis_controls(self) -> None:
         self.run_analysis_button.setEnabled(

@@ -119,6 +119,28 @@ Desktop tests use Qt's offscreen platform. Install the declared dependencies bef
 running the complete suite. Source image/result tests and dataset checks run headlessly.
 The earlier database services, database tests, migrations and server setup were removed.
 
+## Active model selection
+
+Use **Switch model** in the desktop app to choose an inference configuration.
+The replacement checkpoint and class map are fully loaded and compatibility
+checked before the active model changes. The selection is then written
+atomically to the per-user active-model settings and restored on the next
+application start.
+
+If loading, compatibility validation, or settings persistence fails, the
+previous detector remains active and the status message reports the failure.
+An analysis already running keeps the detector, class map, confidence floor,
+and model version captured when it started; its result remains identified with
+that original model even if the active selection changes meanwhile.
+
+## Portable model packages
+
+Export a completed run's registered best RF-DETR checkpoint, source model
+record, class map, training/dataset provenance, validation metadata, and file
+integrity hashes with `python -m app.model_package export`. Reimport verifies
+every payload and applies the normal checkpoint compatibility validator before
+publishing an extracted model. See [portable model packages](docs/model-packages.md).
+
 See [RF-DETR dataset export](docs/rfdetr-dataset-export.md) for converting the
 versioned manifests and approved splits into validated COCO train/valid inputs.
 

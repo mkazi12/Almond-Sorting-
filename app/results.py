@@ -39,6 +39,15 @@ class AnalysisRecord:
     class_counts: Mapping[int, int] | None = None
     session_id: str | None = None
 
+    @property
+    def model_id(self) -> str | None:
+        """Saved model identity (``model_label`` in result schema versions 1-2)."""
+        return self.model_label
+
+    @property
+    def model_version(self) -> str | None:
+        return self.model_label
+
     def __post_init__(self):
         try:
             path = Path(self.image_path).expanduser().resolve()

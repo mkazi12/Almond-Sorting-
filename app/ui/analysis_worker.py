@@ -28,6 +28,11 @@ class AnalysisRequest:
     class_names: Mapping[int, str]
     confidence_floor: float
 
+    @property
+    def model_id(self) -> str:
+        """The persisted model identity captured when this request launched."""
+        return self.model_version
+
 
 @dataclass(frozen=True)
 class AnalysisCompletion:
