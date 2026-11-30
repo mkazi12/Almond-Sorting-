@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from app.image_loader import load_image
 from app.inference import Detection, InferenceError, InferenceResult
+from app.model_selection import ActiveModelSelection
 from app.results import (
     create_analysis, export_csv, load_analysis, save_analysis, source_image_sha256,
 )
@@ -52,6 +53,18 @@ class MainWindowTests(unittest.TestCase):
     def run_analysis_and_wait(self, window):
         window.run_analysis_button.click()
         self.wait_for_analysis(window)
+
+    def model_selection(self, detector, *, classes=None, floor=.25):
+        return ActiveModelSelection(
+            detector=detector,
+            model_version=detector.model_label,
+            checkpoint=self.path.with_name("checkpoint.pth"),
+            checkpoint_sha256="abc123",
+            class_map=classes or {17: "Almond"},
+            variant="nano",
+            device="cpu",
+            confidence_floor=floor,
+        )
 
     def test_preview_without_model_has_no_fabricated_predictions(self):
         window = self.window()
@@ -201,10 +214,17 @@ class MainWindowTests(unittest.TestCase):
         detector = Mock()
         detector.model_label = "rfdetr-nano:checkpoint@abc123"
         detector.predict.side_effect = delayed_prediction
+        replacement_detector = Mock()
+        replacement_detector.model_label = "rfdetr-small:other@def456"
+        replacement = self.model_selection(replacement_detector)
+        selection_store = Mock()
+        selection_loader = Mock(return_value=replacement)
         window = self.window(
             detector=detector,
             class_names={17: "Almond"},
             session_id="session-17",
+            model_selection_store=selection_store,
+            model_selection_loader=selection_loader,
         )
         window.display_image_path(self.path)
 
@@ -225,9 +245,9 @@ class MainWindowTests(unittest.TestCase):
         second_path = self.path.with_name("second.png")
         self.image.fill(QColor("red"))
         self.assertTrue(self.image.save(str(second_path), "PNG"))
-        replacement_detector = Mock()
-        replacement_detector.model_label = "rfdetr-small:other@def456"
-        window.detector = replacement_detector
+        self.assertTrue(window.switch_model("replacement.json"))
+        selection_loader.assert_called_once_with("replacement.json")
+        selection_store.save.assert_called_once_with(replacement)
         window.display_image_path(second_path)
         second_image = window.current_image.copy()
         release.set()
@@ -241,6 +261,10 @@ class MainWindowTests(unittest.TestCase):
         self.assertEqual(completion.request.session_id, "session-17")
         self.assertEqual(completion.analysis.image_path, self.path.resolve())
         self.assertEqual(completion.analysis.model_label, detector.model_label)
+        self.assertEqual(completion.analysis.model_id, detector.model_label)
+        in_flight_result = self.path.with_name("in-flight.json")
+        save_analysis(in_flight_result, completion.analysis)
+        self.assertEqual(load_analysis(in_flight_result).model_id, detector.model_label)
         detector.predict.assert_called_once()
         replacement_detector.predict.assert_not_called()
         self.assertEqual(window.current_path, second_path.resolve())
@@ -253,6 +277,65 @@ class MainWindowTests(unittest.TestCase):
         replacement_detector.predict.assert_called_once()
         self.assertNotEqual(window.last_completion.request.request_id, request.request_id)
         self.assertEqual(window.last_completion.request.model_version, replacement_detector.model_label)
+
+    def test_compatible_replacement_is_persisted_before_becoming_active(self):
+        original = Mock()
+        original.model_label = "original-v1"
+        replacement_detector = Mock()
+        replacement_detector.model_label = "replacement-v2"
+        replacement_detector.predict.return_value = InferenceResult(21, 12, .4)
+        replacement = self.model_selection(
+            replacement_detector, classes={21: "Foreign material"}, floor=.4
+        )
+        store = Mock()
+        loader = Mock(return_value=replacement)
+        window = self.window(
+            detector=original,
+            class_names={17: "Almond"},
+            model_selection_store=store,
+            model_selection_loader=loader,
+        )
+        store.save.side_effect = lambda candidate: self.assertIs(window.detector, original)
+
+        self.assertTrue(window.switch_model("replacement.json"))
+
+        loader.assert_called_once_with("replacement.json")
+        store.save.assert_called_once_with(replacement)
+        self.assertIs(window.detector, replacement_detector)
+        self.assertEqual(window.class_names, {21: "Foreign material"})
+        self.assertEqual(window.confidence_floor, .4)
+        self.assertEqual(window.active_model_version, "replacement-v2")
+        window.display_image_path(self.path)
+        self.run_analysis_and_wait(window)
+        replacement_detector.predict.assert_called_once()
+        self.assertEqual(window.current_analysis.model_label, "replacement-v2")
+
+    def test_failed_load_or_persistence_keeps_previous_model_active(self):
+        original = Mock()
+        original.model_label = "working-v1"
+        replacement_detector = Mock()
+        replacement_detector.model_label = "replacement-v2"
+        replacement = self.model_selection(replacement_detector)
+
+        for loader, store, reason in (
+            (Mock(side_effect=ValueError("class map mismatch")), Mock(), "class map mismatch"),
+            (Mock(return_value=replacement), Mock(), "disk full"),
+        ):
+            with self.subTest(reason=reason):
+                if reason == "disk full":
+                    store.save.side_effect = OSError(reason)
+                window = self.window(
+                    detector=original,
+                    class_names={17: "Almond"},
+                    model_selection_store=store,
+                    model_selection_loader=loader,
+                )
+                self.assertFalse(window.switch_model("replacement.json"))
+                self.assertIs(window.detector, original)
+                self.assertEqual(window.class_names, {17: "Almond"})
+                self.assertEqual(window.active_model_version, "working-v1")
+                self.assertIn(reason, window.status_label.text())
+                self.assertIn("remains working-v1", window.status_label.text())
 
     def test_worker_failure_is_distinct_and_allows_retry(self):
         detector = Mock()

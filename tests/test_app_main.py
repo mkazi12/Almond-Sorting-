@@ -3,41 +3,100 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 from app import __main__ as desktop
+from app.model_selection import ModelSelectionError
 
 
-def test_desktop_launcher_connects_inference_config_to_shared_adapter():
+def test_desktop_launcher_loads_and_persists_explicit_selection():
     class_map = {17: "Almond"}
-    config = SimpleNamespace(
-        checkpoint="checkpoint.pth",
-        class_map=class_map,
-        variant="nano",
-        device="cpu",
-        confidence_floor=0.6,
-    )
     detector = SimpleNamespace(model_label="rfdetr-nano:checkpoint@abc123")
+    selection = SimpleNamespace(
+        detector=detector,
+        class_map=class_map,
+        confidence_floor=0.6,
+        model_version=detector.model_label,
+    )
+    store = Mock()
     application = Mock()
     application.exec.return_value = 0
     data_folder = "/user/app-data"
     with (
-        patch.object(desktop.QStandardPaths, "writableLocation", return_value=data_folder),
-        patch.object(desktop, "load_inference_config", return_value=config) as load_config,
-        patch.object(desktop, "load_detector", return_value=detector) as load_detector,
+        patch.object(desktop, "load_model_selection", return_value=selection) as load_selection,
+        patch.object(desktop, "ModelSelectionStore", return_value=store) as store_type,
         patch.object(desktop, "QApplication", return_value=application),
         patch.object(desktop, "MainWindow") as main_window,
     ):
-        assert desktop.main(["--inference-config", "inference.json"]) == 0
+        assert desktop.main([
+            "--inference-config", "inference.json",
+            "--model-settings", "active-model.json",
+        ]) == 0
 
-    load_config.assert_called_once()
-    load_detector.assert_called_once_with(
-        config.checkpoint, class_map, variant="nano", device="cpu"
-    )
+    store_type.assert_called_once_with(desktop.Path("active-model.json"))
+    load_selection.assert_called_once_with(desktop.Path("inference.json"))
+    store.save.assert_called_once_with(selection)
     main_window.assert_called_once_with(
         detector=detector,
         class_names=class_map,
         confidence_floor=0.6,
         model_label=detector.model_label,
-        view_preference_store=ANY,
+        model_selection_store=store,
+        initial_model_status=None,
     )
-    application.setApplicationName.assert_called_once_with("DINOS Almond Detection")
-    store = main_window.call_args.kwargs["view_preference_store"]
-    assert store.folder == Path(data_folder) / "view_preferences"
+
+
+def test_desktop_launcher_restores_last_successful_selection():
+    selection = SimpleNamespace(
+        detector=SimpleNamespace(model_label="saved-v2"),
+        class_map={1: "Almond"},
+        confidence_floor=0.45,
+        model_version="saved-v2",
+    )
+    store = Mock()
+    application = Mock()
+    application.exec.return_value = 0
+    with (
+        patch.object(desktop, "ModelSelectionStore", return_value=store),
+        patch.object(desktop, "restore_model_selection", return_value=selection) as restore,
+        patch.object(desktop, "load_model_selection") as load,
+        patch.object(desktop, "QApplication", return_value=application),
+        patch.object(desktop, "MainWindow") as main_window,
+    ):
+        assert desktop.main(["--model-settings", "active-model.json"]) == 0
+
+    restore.assert_called_once_with(store)
+    load.assert_not_called()
+    main_window.assert_called_once_with(
+        detector=selection.detector,
+        class_names=selection.class_map,
+        confidence_floor=0.45,
+        model_label="saved-v2",
+        model_selection_store=store,
+        initial_model_status="Restored active model saved-v2.",
+    )
+
+
+def test_restore_failure_starts_unconfigured_and_displays_reason():
+    store = Mock()
+    application = Mock()
+    application.exec.return_value = 0
+    with (
+        patch.object(desktop, "ModelSelectionStore", return_value=store),
+        patch.object(
+            desktop, "restore_model_selection",
+            side_effect=ModelSelectionError("checkpoint is missing"),
+        ),
+        patch.object(desktop, "QApplication", return_value=application),
+        patch.object(desktop, "MainWindow") as main_window,
+    ):
+        assert desktop.main(["--model-settings", "active-model.json"]) == 0
+
+    main_window.assert_called_once_with(
+        detector=None,
+        class_names=None,
+        confidence_floor=0.25,
+        model_label=None,
+        model_selection_store=store,
+        initial_model_status=(
+            "Could not restore the last active model: checkpoint is missing"
+        ),
+    )
+    store.save.assert_not_called()
