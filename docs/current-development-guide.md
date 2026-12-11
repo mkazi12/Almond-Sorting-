@@ -4,22 +4,27 @@ This guide preserves the verified setup and technical workflow that was in the r
 
 ## Environment setup
 
-The project targets Python 3.12. In Windows PowerShell:
+The project targets Python 3.12. Create and activate a virtual environment, install the standard desktop dependencies, and start the app as follows.
+
+Windows PowerShell:
 
 ```powershell
-python -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python -m app
 ```
 
-On macOS/Linux, activate with:
+macOS/Linux:
 
 ```bash
+python3.12 -m venv .venv
 source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m app
 ```
 
-`requirements.txt` contains direct desktop and dataset-tool pins. `versions.md` records the supported Python/platform information and installation limitations. The training stack is intentionally separate.
+`requirements.txt` contains direct desktop and dataset-tool pins. For the full desktop RF-DETR model workflow, use `requirements-models.txt` instead of `requirements.txt` in a fresh environment. It includes `requirements-training.txt` plus PySide6 Essentials and Pillow; using the model requirements avoids the NumPy 2.x versus 1.x pin conflict. The training-only environment uses `requirements-training.txt` separately. `versions.md` records the supported Python/platform information and installation limitations.
 
 ## Desktop workflow
 
@@ -35,12 +40,48 @@ source .venv/bin/activate
 5. Review rendered boxes, class labels, and confidence values.
 6. Save successful analysis results as JSON or export detections as CSV.
 7. Reopen JSON results without running inference again.
+8. Open **Saved models** to inspect registered models, import or export a package, and explicitly activate a model. See [Active model selection](#active-model-selection) and [Portable model packages](#portable-model-packages).
 
 The default input limit is 20 MiB and 40 megapixels. MainWindow can receive different limits in code. JPG/PNG content is verified rather than accepted only by filename.
 
 A preview cannot be saved as a completed analysis. A successful inference with zero detections can be saved and exported.
 
 Changing the preview while analysis runs does not retarget that worker result. Each request captures the source image path and SHA-256, model label, application session ID, class map, and confidence floor.
+
+Confidence and class-visibility controls filter the displayed predictions; they do not modify the saved analysis. View preferences can be restored for a saved analysis.
+
+## Active model selection
+
+Open **Saved models** to browse the local registry. Selecting a row only displays its details; it does not change the active model.
+
+- **Import package** accepts a compatible model ZIP. The app validates its metadata and checkpoint before publishing the model. Import does not activate it.
+- **Use selected model** explicitly activates a saved model. The candidate is loaded and compatibility-checked before the app switches to it. If loading or saving the selection fails, the previous active model remains in use.
+- **Export selected model** creates a ZIP for the selected registry model. Choose a new filename; existing outputs are not overwritten.
+
+When an inference configuration is supplied with `--inference-config`, the app loads that configured detector at startup. Otherwise, it restores the last successfully activated registry model. The default registry is `models/` at the project root, with the active selection recorded in `models/active_model.json`. If the saved model is missing or changed, the app reports the error and remains in preview mode rather than silently selecting another model.
+
+Each analysis captures its detector, class map, confidence floor, model identity, image, and session ID when it starts. Switching models does not retarget an analysis already in progress. Existing saved analyses retain their original model details and can be reopened without running inference.
+
+## Portable model packages
+
+The **Export selected model** action in **Saved models** creates a registry ZIP containing the model record and its checkpoint. The import action validates a compatible registry ZIP before adding it; imported models must still be explicitly activated.
+
+For sharing a completed training run and its provenance, export a portable run package from the command line:
+
+```powershell
+python -m app.model_package export RUN_DIRECTORY\run.json MODEL.zip `
+  --validation-report EVALUATION.json
+```
+
+The validation report is optional. When supplied, its checkpoint hash, dataset identity, and class map must match the selected run. The exported ZIP contains a package manifest, the registered best checkpoint, the source model record, and optional validation metadata, with integrity hashes for each payload. Existing output files are not overwritten unless `--overwrite` is supplied.
+
+Verify and extract a run package with:
+
+```powershell
+python -m app.model_package import MODEL.zip IMPORT_DIRECTORY
+```
+
+The CLI run-package format is distinct from the registry ZIP used by the desktop **Saved models** view. See [configured RF-DETR training](rfdetr-training.md) for run artifacts and [validation and benchmarking](rfdetr-evaluation.md) for evaluation reports.
 
 ## Saved results
 
@@ -55,11 +96,11 @@ The JSON record contains:
 - Confidence floor
 - Detection category IDs, confidence scores, and original-pixel `xyxy` boxes
 
-The source image is referenced, not embedded. Reopening validates the JSON, source dimensions, and source SHA-256. Keep the image beside or otherwise identifiable by the saved JSON. CSV is intended for analysis and sharing, not reopening.
+The source image is referenced, not embedded. Reopening validates the JSON, source dimensions, and source SHA-256. Keep the image beside or otherwise identifiable by the saved JSON. CSV is intended for analysis and sharing, not reopening. Confidence and class-visibility filters affect only the displayed view; they do not change the stored predictions.
 
 ## RF-DETR inference
 
-Copy `configs/inference.example.json` and supply a trusted compatible checkpoint and class map. Use the pinned training environment described in [RF-DETR training](rfdetr-training.md).
+Copy `configs/inference.example.json` and supply a trusted compatible checkpoint and class map. Install the desktop model dependencies described in [Environment setup](#environment-setup); details of the adapter are in [RF-DETR inference](rfdetr-inference.md).
 
 ```powershell
 python -m app --inference-config configs/inference.example.json
