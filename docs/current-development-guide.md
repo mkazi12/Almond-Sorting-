@@ -52,19 +52,23 @@ Confidence and class-visibility controls filter the displayed predictions; they 
 
 ## Active model selection
 
-Open **Saved models** to browse the local registry. Selecting a row only displays its details; it does not change the active model.
+Use **Switch model** to choose an inference JSON configuration. The app loads and compatibility-checks the replacement checkpoint and class map before changing the active model. The selection is saved atomically to per-user settings and restored on the next launch. A load or save failure leaves the previous model active and reports the error.
+
+Open **Saved models** to browse the local registry. Selecting a row only displays its details; it does not change the active model. The details include model versions, classes, dataset provenance, checkpoint availability, and validation summaries. See [saved model registry format](model_registry.md) for the registry record and package requirements.
 
 - **Import package** accepts a compatible model ZIP. The app validates its metadata and checkpoint before publishing the model. Import does not activate it.
 - **Use selected model** explicitly activates a saved model. The candidate is loaded and compatibility-checked before the app switches to it. If loading or saving the selection fails, the previous active model remains in use.
 - **Export selected model** creates a ZIP for the selected registry model. Choose a new filename; existing outputs are not overwritten.
 
-When an inference configuration is supplied with `--inference-config`, the app loads that configured detector at startup. Otherwise, it restores the last successfully activated registry model. The default registry is `models/` at the project root, with the active selection recorded in `models/active_model.json`. If the saved model is missing or changed, the app reports the error and remains in preview mode rather than silently selecting another model.
+An inference configuration supplied with `--inference-config` takes precedence at startup and is saved as the current inference selection. Otherwise, the app restores the last saved inference selection; if none exists, it restores the last successfully activated registry model. The default registry is `models/` at the project root, with its active selection recorded in `models/active_model.json`. If a registry model is missing or changed, the app reports the error and does not silently substitute another model.
 
 Each analysis captures its detector, class map, confidence floor, model identity, image, and session ID when it starts. Switching models does not retarget an analysis already in progress. Existing saved analyses retain their original model details and can be reopened without running inference.
 
 ## Portable model packages
 
 The **Export selected model** action in **Saved models** creates a registry ZIP containing the model record and its checkpoint. The import action validates a compatible registry ZIP before adding it; imported models must still be explicitly activated.
+
+For the registry ZIP contract and desktop import/export behavior, see [saved model registry format](model_registry.md).
 
 For sharing a completed training run and its provenance, export a portable run package from the command line:
 
@@ -81,7 +85,7 @@ Verify and extract a run package with:
 python -m app.model_package import MODEL.zip IMPORT_DIRECTORY
 ```
 
-The CLI run-package format is distinct from the registry ZIP used by the desktop **Saved models** view. See [configured RF-DETR training](rfdetr-training.md) for run artifacts and [validation and benchmarking](rfdetr-evaluation.md) for evaluation reports.
+The CLI run-package format is distinct from the registry ZIP used by the desktop **Saved models** view. See [portable RF-DETR model packages](model-packages.md), [configured RF-DETR training](rfdetr-training.md) for run artifacts, and [validation and benchmarking](rfdetr-evaluation.md) for evaluation reports.
 
 ## Saved results
 
@@ -142,6 +146,8 @@ py -3.12 -m venv .venv-training
 ```
 
 Training configuration validates variants, devices, source paths, typed parameters, dataset structure, and output destinations. A real launch records a run ID, resolved configuration, checkpoints, logs, and optional lineage. Full details and experiment relaunch commands are in [Configured RF-DETR training](rfdetr-training.md).
+
+For the experiment relaunch workflow, see [experiments derived from a previous run](rfdetr-training.md#experiments-derived-from-a-previous-run-scrum-68).
 
 The pinned training dependencies are RF-DETR 1.3.0, PyTorch 2.8.0, torchvision 0.23.0, NumPy 1.26.4, Transformers 4.51.3, and PEFT 0.15.2. The direct pins do not constitute a complete platform lock file.
 

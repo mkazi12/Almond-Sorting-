@@ -28,6 +28,11 @@ class AnalysisRequest:
     class_names: Mapping[int, str]
     confidence_floor: float
 
+    @property
+    def model_id(self) -> str:
+        """The persisted model identity captured when this request launched."""
+        return self.model_version
+
 
 @dataclass(frozen=True)
 class AnalysisCompletion:
@@ -80,6 +85,7 @@ class AnalysisWorker(QRunnable):
                 request.image_path,
                 result,
                 request.class_names,
+                session_id=request.session_id,
                 model_label=request.model_version,
                 expected_image_sha256=request.image_id,
             )

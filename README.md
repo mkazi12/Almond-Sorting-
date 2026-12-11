@@ -9,6 +9,7 @@ AI-assisted image inspection for engineers and quality-control operators reviewi
 
 - [Project overview](#project-overview)
 - [Current capabilities and status](#current-capabilities-and-status-through-sprint-4)
+  - [Desktop workflow](#desktop-workflow)
 - [Visual overview](#visual-overview)
   - [Entity relationship diagram](#entity-relationship-diagram)
 - [Technology stack](#technology-stack)
@@ -38,7 +39,7 @@ The repository includes desktop inspection, saved-model management, dataset prep
 - **Desktop image review:** open JPG/JPEG/PNG files or load the included sample image, with preview support when no detector is configured.
 - **Snapshot inference:** invoke a configured RF-DETR checkpoint in a background Qt worker. The analysis request records the source path and SHA-256, model label, class map, confidence floor, and application session ID.
 - **Detection overlays:** display original-pixel bounding boxes, class labels, and confidence values. Successful results with zero detections are valid.
-- **Saved-model management:** browse registered models, inspect their metadata, import compatible ZIP packages, explicitly activate a model, and export a reusable package. The app restores the last activated registry model at startup unless an inference configuration is supplied. See [active model selection](docs/current-development-guide.md#active-model-selection) and [portable model packages](docs/current-development-guide.md#portable-model-packages) in the development guide.
+- **Saved-model management:** browse registered models, inspect their metadata, import compatible ZIP packages, explicitly activate a model, and export a reusable package. At startup, a command-line inference configuration takes precedence; otherwise, the app restores the saved inference selection or, if none exists, the last activated registry model. See [active model selection](docs/current-development-guide.md#active-model-selection) and [portable model packages](docs/current-development-guide.md#portable-model-packages) in the development guide.
 - **Review controls:** filter displayed detections by confidence and class visibility without changing the saved analysis.
 - **Local result workflow:** save successful analyses as JSON and export detections as CSV; reopen JSON results to restore the source image and overlays without rerunning inference.
 - **Dataset tools:** labeled-image import, approved class mapping, grouping and split manifests, dataset auditing, and train/validation COCO export.
@@ -86,6 +87,12 @@ flowchart LR
 ```
 
 The diagram reflects implemented file-based components and local artifacts. Live feed capture, session replay, authentication, backup services, and database storage are not currently implemented.
+
+### Desktop workflow
+
+Open an image or the included sample, configure an inference JSON file if needed, and run **Run Analysis** to process an image in a background worker. The request keeps a snapshot of the image and model while it runs. Review detections, save results as JSON or CSV, and reopen saved JSON without rerunning inference. Image inputs are limited to 20 MiB and 40 megapixels by default.
+
+Use **Saved models** to inspect saved model versions, import compatible ZIP packages, explicitly activate a model, and export a reusable package. A command-line inference configuration takes precedence at startup; otherwise, the app restores the saved inference selection or, if none exists, the last activated registry model. Without a valid model, it remains in preview mode. See the [current development guide](docs/current-development-guide.md#desktop-workflow), [active model selection](docs/current-development-guide.md#active-model-selection), [registry format](docs/model_registry.md), and [portable model packages](docs/model-packages.md) for details.
 
 ### Entity relationship diagram
 
@@ -153,6 +160,8 @@ The repository can be run from source for development, but it does not yet provi
 **To be completed in CSC 191: consolidated contributor onboarding, local configuration, and development workflow.**
 
 Current setup, desktop workflow, saved-model management, dataset, training, evaluation, and testing instructions are in [the current development guide](docs/current-development-guide.md).
+
+Additional references: [RF-DETR dataset export](docs/rfdetr-dataset-export.md), [configured training](docs/rfdetr-training.md), and [experiment relaunch](docs/rfdetr-training.md#experiments-derived-from-a-previous-run-scrum-68).
 
 ## Team and client
 
